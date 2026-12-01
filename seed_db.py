@@ -8,13 +8,20 @@ import json
 import os
 import re
 import secrets
-import sqlite3
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "uno_motors.db")
+from db import (
+    BASE_DIR,
+    DB_PATH,
+    IS_POSTGRES,
+    execute_ddl,
+    get_conn,
+    get_table_columns,
+    insert_returning_id,
+)
+
 MASTER_XLSX = os.path.join(os.path.dirname(BASE_DIR), "VEHICLE_WORKSHOP_REPORT_BY_TRUCK.xlsx")
 
 
@@ -165,8 +172,9 @@ def normalize_time(val: str) -> str:
     return s
 
 
-def create_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(
+def create_schema(conn) -> None:
+    execute_ddl(
+        conn,
         """
         PRAGMA foreign_keys = ON;
 
@@ -323,7 +331,7 @@ def create_schema(conn: sqlite3.Connection) -> None:
     )
 
 
-def seed_defaults(conn: sqlite3.Connection) -> None:
+def seed_defaults(conn) -> None:
     now = datetime.datetime.now().isoformat(timespec="seconds")
 
     default_users = [
@@ -335,8 +343,9 @@ def seed_defaults(conn: sqlite3.Connection) -> None:
     for uname, pwd, fname, role, phone in default_users:
         conn.execute(
             """
-            INSERT OR IGNORE INTO users (username, password_hash, full_name, role, phone, active, created_at)
+            INSERT INTO users (username, password_hash, full_name, role, phone, active, created_at)
             VALUES (?, ?, ?, ?, ?, 1, ?)
+            ON CONFLICT (username) DO NOTHING
             """,
             (uname, hash_password(pwd), fname, role, phone, now),
         )
@@ -350,9 +359,10 @@ def seed_defaults(conn: sqlite3.Connection) -> None:
     for r in rules:
         conn.execute(
             """
-            INSERT OR IGNORE INTO service_rules
+            INSERT INTO service_rules
             (category_code, name_en, name_fr, interval_km, interval_months, warn_km, warn_days, default_daily_km, use_daily_estimate)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (category_code) DO NOTHING
             """,
             r,
         )
@@ -364,10 +374,10 @@ def seed_defaults(conn: sqlite3.Connection) -> None:
         ("city", "Pointe-Noire, Republic of the Congo"),
     ]
     for k, v in settings:
-        conn.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)", (k, v))
+        conn.execute("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", (k, v))
 
 
-def compute_vehicle_schedule(conn: sqlite3.Connection, vehicle_id: int, ref_date: datetime.date | None = None) -> None:
+def compute_vehicle_schedule(conn, vehicle_id: int, ref_date: datetime.date | None = None) -> None:
     ref_date = ref_date or datetime.date.today()
     veh = conn.execute("SELECT * FROM vehicles WHERE id = ?", (vehicle_id,)).fetchone()
     if not veh:
@@ -485,7 +495,7 @@ def compute_vehicle_schedule(conn: sqlite3.Connection, vehicle_id: int, ref_date
     )
 
 
-def generate_call_list_for_date(conn: sqlite3.Connection, target_date: str | None = None) -> int:
+def generate_call_list_for_date(conn, target_date: str | None = None) -> int:
     """Populate tomorrow's (or target_date's) call list from due/overdue vehicles + unresolved no-answer rollovers."""
     if not target_date:
         target_date = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
@@ -576,9 +586,10 @@ def generate_call_list_for_date(conn: sqlite3.Connection, target_date: str | Non
 
         cur = conn.execute(
             """
-            INSERT OR IGNORE INTO call_list
+            INSERT INTO call_list
             (call_date, vehicle_id, priority_rank, reason_code, reason_detail, status, created_at)
             VALUES (?, ?, ?, ?, ?, 'pending', ?)
+            ON CONFLICT (call_date, vehicle_id) DO NOTHING
             """,
             (target_date, v["id"], prio, reason_code, reason_detail, now),
         )
@@ -588,7 +599,7 @@ def generate_call_list_for_date(conn: sqlite3.Connection, target_date: str | Non
     return inserted
 
 
-def import_master_excel(conn: sqlite3.Connection, xlsx_path: str) -> tuple[int, int]:
+def import_master_excel(conn, xlsx_path: str) -> tuple[int, int]:
     if not os.path.exists(xlsx_path):
         print(f"Master Excel not found at {xlsx_path}, skipping historical import.")
         return (0, 0)
@@ -704,7 +715,8 @@ def import_master_excel(conn: sqlite3.Connection, xlsx_path: str) -> tuple[int, 
 
             if v_lookup_key not in veh_cache:
                 cat = classify_vehicle_category(vis["model"])
-                cur = conn.execute(
+                veh_id_new = insert_returning_id(
+                    conn,
                     """
                     INSERT INTO vehicles
                     (reg_no, customer_name, phone, driver_name, category, model, chassis_no,
@@ -725,7 +737,7 @@ def import_master_excel(conn: sqlite3.Connection, xlsx_path: str) -> tuple[int, 
                         now,
                     ),
                 )
-                veh_cache[v_lookup_key] = cur.lastrowid
+                veh_cache[v_lookup_key] = veh_id_new
                 veh_count += 1
             else:
                 vid = veh_cache[v_lookup_key]
@@ -793,8 +805,8 @@ def import_master_excel(conn: sqlite3.Connection, xlsx_path: str) -> tuple[int, 
         return (veh_count, visit_count)
 
 
-def migrate_schema(conn: sqlite3.Connection) -> None:
-    vr_cols = {r[1] for r in conn.execute("PRAGMA table_info(vehicle_requests)").fetchall()}
+def migrate_schema(conn) -> None:
+    vr_cols = get_table_columns(conn, "vehicle_requests")
     if "request_type" not in vr_cols:
         conn.execute("ALTER TABLE vehicle_requests ADD COLUMN request_type TEXT NOT NULL DEFAULT 'add_vehicle'")
     if "target_vehicle_id" not in vr_cols:
@@ -803,7 +815,7 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE vehicle_requests ADD COLUMN old_phone TEXT DEFAULT ''")
 
 
-def fix_existing_phones_and_plates(conn: sqlite3.Connection) -> None:
+def fix_existing_phones_and_plates(conn) -> None:
     rows = conn.execute("SELECT id, reg_no, phone FROM vehicles").fetchall()
     for r in rows:
         new_phone, _ = normalize_congo_phone(r["phone"], strict=False)
@@ -815,33 +827,34 @@ def fix_existing_phones_and_plates(conn: sqlite3.Connection) -> None:
 
 
 def init_db(force_reseed: bool = False) -> None:
-    if force_reseed and os.path.exists(DB_PATH):
+    if not IS_POSTGRES and force_reseed and os.path.exists(DB_PATH):
         os.remove(DB_PATH)
 
-    is_fresh = not os.path.exists(DB_PATH)
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    create_schema(conn)
-    migrate_schema(conn)
-    seed_defaults(conn)
+    is_fresh = False if IS_POSTGRES else (not os.path.exists(DB_PATH))
+    conn = get_conn()
+    try:
+        create_schema(conn)
+        migrate_schema(conn)
+        seed_defaults(conn)
 
-    existing_vehicles = conn.execute("SELECT COUNT(*) FROM vehicles").fetchone()[0]
-    if is_fresh or existing_vehicles == 0:
-        print(f"Importing master Excel data from {MASTER_XLSX}...")
-        v_cnt, vis_cnt = import_master_excel(conn, MASTER_XLSX)
-        print(f"Imported {v_cnt} vehicles and {vis_cnt} service visits.")
-        tomorrow = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
-        c_cnt = generate_call_list_for_date(conn, tomorrow)
-        print(f"Generated {c_cnt} items for tomorrow's evening call list ({tomorrow}).")
-    else:
-        fix_existing_phones_and_plates(conn)
+        existing_vehicles = conn.execute("SELECT COUNT(*) FROM vehicles").fetchone()[0]
+        if (is_fresh or existing_vehicles == 0) and os.path.exists(MASTER_XLSX):
+            print(f"Importing master Excel data from {MASTER_XLSX}...")
+            v_cnt, vis_cnt = import_master_excel(conn, MASTER_XLSX)
+            print(f"Imported {v_cnt} vehicles and {vis_cnt} service visits.")
+            tomorrow = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+            c_cnt = generate_call_list_for_date(conn, tomorrow)
+            print(f"Generated {c_cnt} items for tomorrow's evening call list ({tomorrow}).")
+        elif existing_vehicles > 0:
+            fix_existing_phones_and_plates(conn)
 
-    conn.commit()
-    conn.close()
+        conn.commit()
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":
     import sys
     force = "--reseed" in sys.argv
     init_db(force_reseed=force)
-    print(f"Database ready at {DB_PATH}")
+    print(f"Database ready ({'PostgreSQL / Neon' if IS_POSTGRES else DB_PATH})")

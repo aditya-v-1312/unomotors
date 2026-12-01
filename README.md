@@ -16,7 +16,16 @@ python3 server.py
 
 Then open **http://localhost:8080** in any desktop or mobile browser.
 
-To initialize a fresh SQLite database (`uno_motors.db`) with custom passwords (or reseed from `../VEHICLE_WORKSHOP_REPORT_BY_TRUCK.xlsx`):
+### Deploy Online (Render Free Tier + Neon PostgreSQL)
+1. Create a free PostgreSQL database on [Neon](https://neon.tech) and copy its connection string (`postgresql://...?sslmode=require`).
+2. Deploy this repo on [Render](https://render.com) using the included `render.yaml` Blueprint (or create a Web Service running `pip install -r requirements.txt` and `python3 server.py`), and set `DATABASE_URL` + `UNO_ADMIN_PASS`, `UNO_BOSS_PASS`, `UNO_GARAGE_PASS`, `UNO_HELPER_PASS`.
+3. Push your existing local data (`uno_motors.db`) to Neon once from your computer:
+```bash
+pip install psycopg[binary]
+DATABASE_URL="postgresql://..." python3 sync_sqlite_to_postgres.py
+```
+
+To initialize a fresh SQLite database (`uno_motors.db`) locally with custom passwords (or reseed from `../VEHICLE_WORKSHOP_REPORT_BY_TRUCK.xlsx`):
 ```bash
 UNO_ADMIN_PASS="..." UNO_BOSS_PASS="..." UNO_GARAGE_PASS="..." UNO_HELPER_PASS="..." python3 seed_db.py --reseed
 ```

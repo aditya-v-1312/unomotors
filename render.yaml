@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: uno-motors
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python3 server.py
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: TZ
+        value: Africa/Brazzaville
+      - key: DATABASE_URL
+        sync: false
+      - key: UNO_ADMIN_PASS
+        sync: false
+      - key: UNO_BOSS_PASS
+        sync: false
+      - key: UNO_GARAGE_PASS
+        sync: false
+      - key: UNO_HELPER_PASS
+        sync: false

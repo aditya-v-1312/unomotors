@@ -9,6 +9,7 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 
+from db import insert_returning_id
 from seed_db import (
     classify_vehicle_category,
     compute_vehicle_schedule,
@@ -344,7 +345,8 @@ def run_import(
             ).fetchone()
 
             if existing_v is None:
-                cur = conn.execute(
+                vid = insert_returning_id(
+                    conn,
                     """
                     INSERT INTO vehicles
                     (reg_no, customer_name, phone, driver_name, category, model, chassis_no, colour,
@@ -369,7 +371,6 @@ def run_import(
                         now,
                     ),
                 )
-                vid = cur.lastrowid
                 stats["inserted_vehicles"] += 1
                 affected_vehicle_ids.add(vid)
             else:

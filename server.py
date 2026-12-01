@@ -12,15 +12,14 @@ import json
 import mimetypes
 import os
 import secrets
-import sqlite3
 import threading
 import time
 import urllib.parse
+from typing import Any
 
+from db import BASE_DIR, DB_PATH, IS_POSTGRES, get_conn, insert_returning_id
 from importer import run_import
 from seed_db import (
-    BASE_DIR,
-    DB_PATH,
     compute_vehicle_schedule,
     generate_call_list_for_date,
     hash_password,
@@ -35,14 +34,7 @@ PORT = int(os.environ.get("PORT", "8080"))
 HOST = os.environ.get("HOST", "0.0.0.0")
 
 
-def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
-
-
-def log_audit(conn: sqlite3.Connection, user: dict, action: str, target_type: str = "", target_id: str = "", details: str = "") -> None:
+def log_audit(conn: Any, user: dict, action: str, target_type: str = "", target_id: str = "", details: str = "") -> None:
     conn.execute(
         """
         INSERT INTO audit_logs (username, role, action, target_type, target_id, details, created_at)
@@ -60,7 +52,7 @@ def log_audit(conn: sqlite3.Connection, user: dict, action: str, target_type: st
     )
 
 
-def row_to_dict(row: sqlite3.Row | None) -> dict | None:
+def row_to_dict(row: Any) -> dict | None:
     if row is None:
         return None
     return {k: row[k] for k in row.keys()}
@@ -99,7 +91,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
         except Exception:
             return {}
 
-    def get_current_user(self, conn: sqlite3.Connection) -> dict | None:
+    def get_current_user(self, conn: Any) -> dict | None:
         token = None
         if "Cookie" in self.headers:
             c = http.cookies.SimpleCookie()
@@ -125,7 +117,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
         ).fetchone()
         return row_to_dict(row)
 
-    def require_auth(self, conn: sqlite3.Connection, roles: list[str] | None = None) -> dict | None:
+    def require_auth(self, conn: Any, roles: list[str] | None = None) -> dict | None:
         user = self.get_current_user(conn)
         if not user:
             self.send_error_json("Authentication required", 401)
@@ -170,7 +162,11 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
         conn = get_conn()
         try:
             if path == "/api/health":
-                self.send_json({"ok": True, "time": datetime.datetime.now().isoformat()})
+                self.send_json({
+                    "ok": True,
+                    "db": "postgres" if IS_POSTGRES else "sqlite",
+                    "time": datetime.datetime.now().isoformat(),
+                })
                 return
 
             if path == "/api/me":
@@ -333,7 +329,9 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
                 }
                 log_audit(conn, user_dict, "LOGIN", "user", row["id"], "User logged in")
                 conn.commit()
-                cookie = f"uno_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600"
+                is_https = (self.headers.get("X-Forwarded-Proto", "") or "").lower() == "https"
+                secure_flag = "; Secure" if is_https else ""
+                cookie = f"uno_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600{secure_flag}"
                 self.send_json({"user": user_dict, "token": token}, extra_headers={"Set-Cookie": cookie})
                 return
 
@@ -344,7 +342,9 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
                     if "uno_session" in c:
                         conn.execute("DELETE FROM sessions WHERE token = ?", (c["uno_session"].value,))
                         conn.commit()
-                self.send_json({"ok": True}, extra_headers={"Set-Cookie": "uno_session=; Path=/; Max-Age=0"})
+                is_https = (self.headers.get("X-Forwarded-Proto", "") or "").lower() == "https"
+                secure_flag = "; Secure" if is_https else ""
+                self.send_json({"ok": True}, extra_headers={"Set-Cookie": f"uno_session=; Path=/; Max-Age=0{secure_flag}"})
                 return
 
             if path == "/api/vehicles":
@@ -490,7 +490,10 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
                 for k in ("evening_call_hour", "next_jc_seq", "company_name", "city"):
                     if k in body:
-                        conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)", (k, str(body[k])))
+                        conn.execute(
+                            "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                            (k, str(body[k])),
+                        )
                 log_audit(conn, user, "UPDATE_SETTINGS", "settings", "app", json.dumps(body))
                 conn.commit()
                 self.send_json({"ok": True})
@@ -503,7 +506,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
     # =========================================================================
     # HANDLER IMPLEMENTATIONS
     # =========================================================================
-    def handle_stats(self, conn: sqlite3.Connection, user: dict) -> None:
+    def handle_stats(self, conn: Any, user: dict) -> None:
         today = datetime.date.today().isoformat()
         tomorrow = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
 
@@ -530,7 +533,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
                        SUM(CASE WHEN v.reminder_status='due_soon' THEN 1 ELSE 0 END) AS due_soon
                 FROM vehicles v
                 LEFT JOIN service_rules r ON r.category_code = v.category
-                GROUP BY v.category
+                GROUP BY v.category, r.name_en, r.name_fr
                 """
             ).fetchall()
         ]
@@ -631,7 +634,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
 
         self.send_json(resp)
 
-    def handle_list_vehicles(self, conn: sqlite3.Connection, user: dict, qs: dict) -> None:
+    def handle_list_vehicles(self, conn: Any, user: dict, qs: dict) -> None:
         q = (qs.get("q", [""])[0] or "").strip()
         category = (qs.get("category", [""])[0] or "").strip()
         status = (qs.get("status", [""])[0] or "").strip()
@@ -646,7 +649,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
             conds.append("reg_no NOT LIKE 'NO_REG%'")
         if q:
             like = f"%{q}%"
-            conds.append("(reg_no LIKE ? OR customer_name LIKE ? OR chassis_no LIKE ? OR model LIKE ? OR phone LIKE ? OR driver_name LIKE ?)")
+            conds.append("(LOWER(reg_no) LIKE LOWER(?) OR LOWER(customer_name) LIKE LOWER(?) OR LOWER(chassis_no) LIKE LOWER(?) OR LOWER(model) LIKE LOWER(?) OR LOWER(phone) LIKE LOWER(?) OR LOWER(driver_name) LIKE LOWER(?))")
             params.extend([like, like, like, like, like, like])
         if category:
             conds.append("category = ?")
@@ -686,7 +689,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
 
         self.send_json({"vehicles": vehicles, "total": total, "page": page, "limit": limit})
 
-    def handle_get_vehicle(self, conn: sqlite3.Connection, user: dict, vid: int) -> None:
+    def handle_get_vehicle(self, conn: Any, user: dict, vid: int) -> None:
         veh = row_to_dict(conn.execute("SELECT * FROM vehicles WHERE id = ?", (vid,)).fetchone())
         if not veh:
             self.send_error_json("Vehicle not found", 404)
@@ -729,7 +732,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
             "pending_phone_requests": pending_phone_requests,
         })
 
-    def handle_create_vehicle(self, conn: sqlite3.Connection, user: dict, body: dict) -> None:
+    def handle_create_vehicle(self, conn: Any, user: dict, body: dict) -> None:
         allow_special = bool(body.get("allow_special_plate", False))
         try:
             reg_no, _ = normalize_congo_plate(body.get("reg_no") or "", strict=not allow_special)
@@ -750,7 +753,8 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
         now = datetime.datetime.now().isoformat(timespec="seconds")
         last_date = (body.get("last_service_date") or datetime.date.today().isoformat())[:10]
         last_km = parse_int_safe(body.get("last_km", 0))
-        cur = conn.execute(
+        vid = insert_returning_id(
+            conn,
             """
             INSERT INTO vehicles
             (reg_no, customer_name, phone, driver_name, category, model, chassis_no, colour,
@@ -775,13 +779,12 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
                 now,
             ),
         )
-        vid = cur.lastrowid
         compute_vehicle_schedule(conn, vid)
         log_audit(conn, user, "CREATE_VEHICLE", "vehicle", vid, f"Added {reg_no} ({customer_name})")
         conn.commit()
         self.send_json({"vehicle": row_to_dict(conn.execute("SELECT * FROM vehicles WHERE id = ?", (vid,)).fetchone())}, 201)
 
-    def handle_update_vehicle(self, conn: sqlite3.Connection, user: dict, vid: int, body: dict) -> None:
+    def handle_update_vehicle(self, conn: Any, user: dict, vid: int, body: dict) -> None:
         veh = conn.execute("SELECT * FROM vehicles WHERE id = ?", (vid,)).fetchone()
         if not veh:
             self.send_error_json("Vehicle not found", 404)
@@ -815,7 +818,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
 
         self.send_json({"vehicle": row_to_dict(conn.execute("SELECT * FROM vehicles WHERE id = ?", (vid,)).fetchone())})
 
-    def handle_merge_vehicles(self, conn: sqlite3.Connection, user: dict, body: dict) -> None:
+    def handle_merge_vehicles(self, conn: Any, user: dict, body: dict) -> None:
         source_id = parse_int_safe(body.get("source_id"))
         target_id = parse_int_safe(body.get("target_id"))
         if not source_id or not target_id or source_id == target_id:
@@ -829,15 +832,22 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         conn.execute("UPDATE visits SET vehicle_id = ? WHERE vehicle_id = ?", (target_id, source_id))
-        conn.execute("UPDATE OR IGNORE call_list SET vehicle_id = ? WHERE vehicle_id = ?", (target_id, source_id))
-        conn.execute("DELETE FROM call_list WHERE vehicle_id = ?", (source_id,))
+        conn.execute(
+            """
+            DELETE FROM call_list
+            WHERE vehicle_id = ?
+              AND call_date IN (SELECT call_date FROM call_list WHERE vehicle_id = ?)
+            """,
+            (source_id, target_id),
+        )
+        conn.execute("UPDATE call_list SET vehicle_id = ? WHERE vehicle_id = ?", (target_id, source_id))
         conn.execute("DELETE FROM vehicles WHERE id = ?", (source_id,))
         compute_vehicle_schedule(conn, target_id)
         log_audit(conn, user, "MERGE_VEHICLES", "vehicle", target_id, f"Merged {src['reg_no']} (#{source_id}) into {tgt['reg_no']} (#{target_id})")
         conn.commit()
         self.send_json({"ok": True, "target_id": target_id})
 
-    def handle_create_vehicle_request(self, conn: sqlite3.Connection, user: dict, body: dict) -> None:
+    def handle_create_vehicle_request(self, conn: Any, user: dict, body: dict) -> None:
         req_type = (body.get("request_type") or "add_vehicle").strip()
         if req_type not in ("add_vehicle", "phone_change"):
             self.send_error_json("Invalid request_type", 400)
@@ -881,7 +891,8 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             notes = (body.get("notes") or "").strip()
-            cur = conn.execute(
+            rid = insert_returning_id(
+                conn,
                 """
                 INSERT INTO vehicle_requests
                 (request_type, target_vehicle_id, reg_no, customer_name, old_phone, phone, driver_name,
@@ -905,7 +916,6 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
                     now,
                 ),
             )
-            rid = cur.lastrowid
             log_audit(
                 conn,
                 user,
@@ -931,7 +941,8 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_error_json("Registration number and customer name are required", 400)
             return
 
-        cur = conn.execute(
+        rid = insert_returning_id(
+            conn,
             """
             INSERT INTO vehicle_requests
             (request_type, target_vehicle_id, reg_no, customer_name, old_phone, phone, driver_name,
@@ -953,12 +964,11 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
                 now,
             ),
         )
-        rid = cur.lastrowid
         log_audit(conn, user, "REQUEST_VEHICLE", "vehicle_request", rid, f"Requested addition of {reg_no} ({customer_name})")
         conn.commit()
         self.send_json({"request": row_to_dict(conn.execute("SELECT * FROM vehicle_requests WHERE id = ?", (rid,)).fetchone())}, 201)
 
-    def handle_review_vehicle_request(self, conn: sqlite3.Connection, user: dict, rid: int, body: dict) -> None:
+    def handle_review_vehicle_request(self, conn: Any, user: dict, rid: int, body: dict) -> None:
         req = conn.execute("SELECT * FROM vehicle_requests WHERE id = ?", (rid,)).fetchone()
         if not req:
             self.send_error_json("Request not found", 404)
@@ -1027,7 +1037,8 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         today_str = datetime.date.today().isoformat()
-        cur = conn.execute(
+        vid = insert_returning_id(
+            conn,
             """
             INSERT INTO vehicles
             (reg_no, customer_name, phone, driver_name, category, model, chassis_no, colour,
@@ -1052,7 +1063,6 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
                 now,
             ),
         )
-        vid = cur.lastrowid
         compute_vehicle_schedule(conn, vid)
         conn.execute(
             "UPDATE vehicle_requests SET status='approved', reviewed_by=?, review_notes=?, reviewed_at=? WHERE id=?",
@@ -1062,7 +1072,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
         conn.commit()
         self.send_json({"ok": True, "status": "approved", "request_type": "add_vehicle", "vehicle_id": vid})
 
-    def handle_list_visits(self, conn: sqlite3.Connection, qs: dict) -> None:
+    def handle_list_visits(self, conn: Any, qs: dict) -> None:
         status = (qs.get("status", [""])[0] or "").strip()
         q = (qs.get("q", [""])[0] or "").strip()
         limit = min(200, max(10, int(qs.get("limit", ["60"])[0] or "60")))
@@ -1076,7 +1086,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
             params.append(status)
         if q:
             like = f"%{q}%"
-            conds.append("(v.reg_no LIKE ? OR v.customer_name LIKE ? OR vi.jc_no LIKE ? OR vi.technician LIKE ?)")
+            conds.append("(LOWER(v.reg_no) LIKE LOWER(?) OR LOWER(v.customer_name) LIKE LOWER(?) OR LOWER(vi.jc_no) LIKE LOWER(?) OR LOWER(vi.technician) LIKE LOWER(?))")
             params.extend([like, like, like, like])
 
         where_sql = (" WHERE " + " AND ".join(conds)) if conds else ""
@@ -1098,7 +1108,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
         ]
         self.send_json({"visits": rows})
 
-    def handle_gate_in(self, conn: sqlite3.Connection, user: dict, body: dict) -> None:
+    def handle_gate_in(self, conn: Any, user: dict, body: dict) -> None:
         vehicle_id = parse_int_safe(body.get("vehicle_id"))
         if not vehicle_id:
             self.send_error_json("vehicle_id is required", 400)
@@ -1135,7 +1145,10 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
         seq_num = int(seq_row["value"]) if seq_row else 2200
         jc_no = (body.get("jc_no") or "").strip() or f"UNO-{seq_num}"
         if not body.get("jc_no"):
-            conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('next_jc_seq', ?)", (str(seq_num + 1),))
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('next_jc_seq', ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                (str(seq_num + 1),),
+            )
 
         raw_contact = (body.get("driver_contact") or "").strip()
         try:
@@ -1148,7 +1161,8 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
         today_str = datetime.date.today().isoformat()
         presets_json = json.dumps(body.get("presets") or [])
 
-        cur = conn.execute(
+        visit_id = insert_returning_id(
+            conn,
             """
             INSERT INTO visits
             (jc_no, vehicle_id, service_date, gate_in_at, status, kms, service_type,
@@ -1174,7 +1188,6 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
                 now_iso,
             ),
         )
-        visit_id = cur.lastrowid
         # Update phone/driver if newly provided
         if raw_contact or body.get("driver_name"):
             conn.execute(
@@ -1201,7 +1214,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
             201,
         )
 
-    def handle_gate_out(self, conn: sqlite3.Connection, user: dict, visit_id: int, body: dict) -> None:
+    def handle_gate_out(self, conn: Any, user: dict, visit_id: int, body: dict) -> None:
         vis = conn.execute("SELECT * FROM visits WHERE id = ?", (visit_id,)).fetchone()
         if not vis:
             self.send_error_json("Visit not found", 404)
@@ -1268,7 +1281,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
         conn.commit()
         self.send_json({"visit": row_to_dict(conn.execute("SELECT * FROM visits WHERE id = ?", (visit_id,)).fetchone())})
 
-    def handle_update_visit(self, conn: sqlite3.Connection, user: dict, visit_id: int, body: dict) -> None:
+    def handle_update_visit(self, conn: Any, user: dict, visit_id: int, body: dict) -> None:
         vis = conn.execute("SELECT * FROM visits WHERE id = ?", (visit_id,)).fetchone()
         if not vis:
             self.send_error_json("Visit not found", 404)
@@ -1300,7 +1313,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
 
         self.send_json({"visit": row_to_dict(conn.execute("SELECT * FROM visits WHERE id = ?", (visit_id,)).fetchone())})
 
-    def handle_get_jobcard(self, conn: sqlite3.Connection, visit_id: int) -> None:
+    def handle_get_jobcard(self, conn: Any, visit_id: int) -> None:
         row = conn.execute(
             """
             SELECT vi.*, v.reg_no, v.customer_name, v.phone, v.driver_name AS veh_driver,
@@ -1316,7 +1329,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         self.send_json({"jobcard": row_to_dict(row)})
 
-    def handle_list_call_list(self, conn: sqlite3.Connection, qs: dict) -> None:
+    def handle_list_call_list(self, conn: Any, qs: dict) -> None:
         view = (qs.get("view", ["call_list"])[0] or "call_list").strip()
         target_date = (qs.get("date", [""])[0] or "").strip()
         if not target_date:
@@ -1379,7 +1392,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
         ]
         self.send_json({"items": rows, "date": target_date, "view": "call_list"})
 
-    def handle_log_call(self, conn: sqlite3.Connection, user: dict, call_id: int, body: dict) -> None:
+    def handle_log_call(self, conn: Any, user: dict, call_id: int, body: dict) -> None:
         item = conn.execute("SELECT * FROM call_list WHERE id = ?", (call_id,)).fetchone()
         if not item:
             self.send_error_json("Call list item not found", 404)
@@ -1417,7 +1430,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
         conn.commit()
         self.send_json({"ok": True, "status": status})
 
-    def handle_update_rule(self, conn: sqlite3.Connection, user: dict, cat: str, body: dict) -> None:
+    def handle_update_rule(self, conn: Any, user: dict, cat: str, body: dict) -> None:
         existing = conn.execute("SELECT * FROM service_rules WHERE category_code = ?", (cat,)).fetchone()
         if not existing:
             self.send_error_json("Category rule not found", 404)
@@ -1447,7 +1460,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
         conn.commit()
         self.send_json({"ok": True, "recomputed_vehicles": len(vids)})
 
-    def handle_create_user(self, conn: sqlite3.Connection, user: dict, body: dict) -> None:
+    def handle_create_user(self, conn: Any, user: dict, body: dict) -> None:
         uname = (body.get("username") or "").strip().lower()
         pwd = body.get("password") or ""
         full_name = (body.get("full_name") or "").strip()
@@ -1460,15 +1473,16 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_error_json("Username already exists", 409)
             return
         now = datetime.datetime.now().isoformat(timespec="seconds")
-        cur = conn.execute(
+        new_uid = insert_returning_id(
+            conn,
             "INSERT INTO users (username, password_hash, full_name, role, phone, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
             (uname, hash_password(pwd), full_name, role, (body.get("phone") or "").strip(), now),
         )
-        log_audit(conn, user, "CREATE_USER", "user", cur.lastrowid, f"Created user {uname} ({role})")
+        log_audit(conn, user, "CREATE_USER", "user", new_uid, f"Created user {uname} ({role})")
         conn.commit()
-        self.send_json({"id": cur.lastrowid}, 201)
+        self.send_json({"id": new_uid}, 201)
 
-    def handle_update_user(self, conn: sqlite3.Connection, user: dict, uid: int, body: dict) -> None:
+    def handle_update_user(self, conn: Any, user: dict, uid: int, body: dict) -> None:
         row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
         if not row:
             self.send_error_json("User not found", 404)
@@ -1486,7 +1500,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
         conn.commit()
         self.send_json({"ok": True})
 
-    def handle_export_csv(self, conn: sqlite3.Connection, qs: dict) -> None:
+    def handle_export_csv(self, conn: Any, qs: dict) -> None:
         scope = (qs.get("scope", ["vehicles"])[0] or "vehicles").strip()
         buf = io.StringIO()
         writer = csv.writer(buf)
@@ -1567,7 +1581,7 @@ class UnoRequestHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def handle_import_data(self, conn: sqlite3.Connection, user: dict, body: dict) -> None:
+    def handle_import_data(self, conn: Any, user: dict, body: dict) -> None:
         mode = (body.get("mode") or "vehicles").strip()
         filename = (body.get("filename") or "upload.csv").strip()
         b64 = body.get("content_base64") or ""
@@ -1645,7 +1659,8 @@ def run_server() -> None:
     httpd = http.server.ThreadingHTTPServer((HOST, PORT), UnoRequestHandler)
     print("=" * 68)
     print("  UNO MOTORS WORKSHOP & SERVICE REMINDER WEB APP")
-    print(f"  Listening on: http://localhost:{PORT}")
+    print(f"  Listening on: http://{HOST}:{PORT}")
+    print(f"  Database:     {'PostgreSQL (Neon)' if IS_POSTGRES else DB_PATH}")
     print("  Active Roles: admin (addy) · boss (vijpra) · garage (tvsgarage) · salesgirl (tvsshoppnr)")
     print("=" * 68)
     try:
