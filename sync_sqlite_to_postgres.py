@@ -30,7 +30,7 @@ def sync() -> None:
 
     src = sqlite3.connect(DB_PATH)
     src.row_factory = sqlite3.Row
-    dst = get_conn()
+    dst = get_conn(direct=True)
     try:
         create_schema(dst)
         migrate_schema(dst)

@@ -1,0 +1,12 @@
+{
+  "name": "uno-motors-app",
+  "private": true,
+  "scripts": {
+    "build": "PY_BIN=python3; if [ -x .venv/bin/python3 ]; then PY_BIN=.venv/bin/python3; fi; $PY_BIN -m py_compile db.py seed_db.py importer.py server.py sync_sqlite_to_postgres.py && node --check static/app.js",
+    "start": "./start.sh"
+  },
+  "dependencies": {
+    "@neon/config": "^1.14.13",
+    "@neon/env": "^2.1.16"
+  }
+}

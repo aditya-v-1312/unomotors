@@ -517,38 +517,50 @@ def generate_call_list_for_date(conn, target_date: str | None = None) -> int:
         """
     ).fetchall()
 
-    # Track unresolved no-answer calls from recent 3 days so they auto-roll over
+    # Track unresolved no-answer calls from recent 4 days so they auto-roll over
+    lookback_date = (ref_dt - datetime.timedelta(days=4)).isoformat()
     rollover_ids = {
         row["vehicle_id"]
         for row in conn.execute(
             """
             SELECT DISTINCT vehicle_id FROM call_list
-            WHERE call_date < ? AND call_date >= date(?, '-4 day')
+            WHERE call_date < ? AND call_date >= ?
               AND status = 'no_answer'
             """,
-            (target_date, target_date),
+            (target_date, lookback_date),
         ).fetchall()
     }
 
-    inserted = 0
+    today_str = datetime.date.today().isoformat()
+    confirmed_ids = {
+        row["vehicle_id"]
+        for row in conn.execute(
+            """
+            SELECT DISTINCT vehicle_id FROM call_list
+            WHERE status = 'confirmed' AND appointment_date >= ?
+            """,
+            (today_str,),
+        ).fetchall()
+    }
+    existing_ids = {
+        row["vehicle_id"]
+        for row in conn.execute(
+            "SELECT vehicle_id FROM call_list WHERE call_date = ?",
+            (target_date,),
+        ).fetchall()
+    }
+
+    to_insert: list[tuple] = []
     for v in rows:
+        if v["id"] in existing_ids or v["id"] in confirmed_ids:
+            continue
+
         if v["snooze_until"]:
             try:
                 if datetime.date.fromisoformat(v["snooze_until"][:10]) >= ref_dt:
                     continue
             except Exception:
                 pass
-
-        # Skip if already confirmed for an upcoming appointment
-        already_confirmed = conn.execute(
-            """
-            SELECT 1 FROM call_list
-            WHERE vehicle_id = ? AND status = 'confirmed' AND appointment_date >= ?
-            """,
-            (v["id"], datetime.date.today().isoformat()),
-        ).fetchone()
-        if already_confirmed:
-            continue
 
         try:
             due_dt = datetime.date.fromisoformat(v["next_due_date"][:10])
@@ -584,19 +596,20 @@ def generate_call_list_for_date(conn, target_date: str | None = None) -> int:
         else:
             continue
 
-        cur = conn.execute(
+        to_insert.append((target_date, v["id"], prio, reason_code, reason_detail, now))
+
+    if to_insert:
+        conn.executemany(
             """
             INSERT INTO call_list
             (call_date, vehicle_id, priority_rank, reason_code, reason_detail, status, created_at)
             VALUES (?, ?, ?, ?, ?, 'pending', ?)
             ON CONFLICT (call_date, vehicle_id) DO NOTHING
             """,
-            (target_date, v["id"], prio, reason_code, reason_detail, now),
+            to_insert,
         )
-        if cur.rowcount > 0:
-            inserted += 1
 
-    return inserted
+    return len(to_insert)
 
 
 def import_master_excel(conn, xlsx_path: str) -> tuple[int, int]:
@@ -831,7 +844,7 @@ def init_db(force_reseed: bool = False) -> None:
         os.remove(DB_PATH)
 
     is_fresh = False if IS_POSTGRES else (not os.path.exists(DB_PATH))
-    conn = get_conn()
+    conn = get_conn(direct=True)
     try:
         create_schema(conn)
         migrate_schema(conn)

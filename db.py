@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unified database compatibility layer (SQLite locally, PostgreSQL / Neon via DATABASE_URL)."""
 
+import decimal
 import os
 import re
 import sqlite3
@@ -8,11 +9,41 @@ import sqlite3
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("UNO_DB_PATH") or os.path.join(BASE_DIR, "uno_motors.db")
 
-_raw_db_url = (os.environ.get("DATABASE_URL") or "").strip()
-if _raw_db_url.startswith("postgres://"):
-    _raw_db_url = "postgresql://" + _raw_db_url[len("postgres://"):]
 
-DATABASE_URL = _raw_db_url
+def _load_env_files() -> None:
+    """Load .env and .env.local into os.environ without overriding explicit shell env vars."""
+    protected = set(os.environ.keys())
+    for fname in (".env", ".env.local"):
+        fpath = os.path.join(BASE_DIR, fname)
+        if not os.path.exists(fpath):
+            continue
+        with open(fpath, "r", encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+                    val = val[1:-1]
+                if key and key not in protected:
+                    os.environ[key] = val
+
+
+def _normalize_pg_url(raw: str) -> str:
+    s = (raw or "").strip()
+    if s.startswith("postgres://"):
+        s = "postgresql://" + s[len("postgres://"):]
+    return s
+
+
+_load_env_files()
+
+DATABASE_URL = _normalize_pg_url(os.environ.get("DATABASE_URL", ""))
+DATABASE_URL_UNPOOLED = _normalize_pg_url(os.environ.get("DATABASE_URL_UNPOOLED", "")) or DATABASE_URL
 IS_POSTGRES = DATABASE_URL.startswith("postgresql://")
 
 
@@ -87,6 +118,12 @@ class _DummyCursor:
         return []
 
 
+def _coerce_pg_val(val):
+    if isinstance(val, decimal.Decimal):
+        return int(val) if val == val.to_integral_value() else float(val)
+    return val
+
+
 class PgCursorWrapper:
     """Wraps a psycopg cursor to expose DualRow results cleanly."""
 
@@ -103,11 +140,11 @@ class PgCursorWrapper:
         row = self._cur.fetchone()
         if row is None:
             return None
-        return DualRow(self._cols, tuple(row))
+        return DualRow(self._cols, tuple(_coerce_pg_val(v) for v in row))
 
     def fetchall(self) -> list[DualRow]:
         rows = self._cur.fetchall()
-        return [DualRow(self._cols, tuple(r)) for r in rows]
+        return [DualRow(self._cols, tuple(_coerce_pg_val(v) for v in r)) for r in rows]
 
 
 class PgConnWrapper:
@@ -131,6 +168,15 @@ class PgConnWrapper:
             cur.execute(adapted)
         return PgCursorWrapper(cur)
 
+    def executemany(self, sql: str, seq_of_params) -> int:
+        params_list = [tuple(p) for p in seq_of_params]
+        if not params_list:
+            return 0
+        adapted = _adapt_pg_sql(sql, has_params=True)
+        cur = self._conn.cursor()
+        cur.executemany(adapted, params_list)
+        return len(params_list)
+
     def commit(self) -> None:
         self._conn.commit()
 
@@ -141,11 +187,14 @@ class PgConnWrapper:
         self._conn.close()
 
 
-def get_conn():
-    """Open a database connection (PostgreSQL if DATABASE_URL is set, otherwise local SQLite)."""
+def get_conn(direct: bool = False):
+    """Open a database connection (pooled Neon PostgreSQL by default, unpooled when direct=True, else local SQLite)."""
     if IS_POSTGRES:
         import psycopg
-        raw = psycopg.connect(DATABASE_URL)
+        dsn = DATABASE_URL_UNPOOLED if direct else DATABASE_URL
+        # Disable auto-prepared statements on pooled (-pooler / PgBouncer) connections
+        prep = 5 if direct else None
+        raw = psycopg.connect(dsn, connect_timeout=15, prepare_threshold=prep)
         return PgConnWrapper(raw)
 
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)

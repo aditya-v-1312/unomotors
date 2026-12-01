@@ -16,4 +16,7 @@
 # Python & OS files
 __pycache__/
 *.py[cod]
+.venv/
 .DS_Store
+.neon
+node_modules/
