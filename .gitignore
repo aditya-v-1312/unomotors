@@ -1,0 +1,19 @@
+# Local database containing customer & fleet records
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Spreadsheets / imported data exports
+*.xlsx
+*.xlsm
+*.csv
+
+# Environment overrides
+.env
+.env.*
+
+# Python & OS files
+__pycache__/
+*.py[cod]
+.DS_Store
